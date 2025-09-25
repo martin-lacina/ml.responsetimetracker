@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+    <EnablePackageVersionOverride>false</EnablePackageVersionOverride>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Packages for product -->
+    <PackageVersion Include="Nerdbank.GitVersioning" Version="3.7.115" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Packages for unit tests -->
+    <PackageVersion Include="Microsoft.NET.Test.SDK" Version="17.4.1" />
+    <PackageVersion Include="Moq" Version="4.18.0" />
+    <PackageVersion Include="NUnit" Version="3.13.3" />
+    <PackageVersion Include="NUnit3TestAdapter" Version="4.2.1" />
+  </ItemGroup>
+</Project>

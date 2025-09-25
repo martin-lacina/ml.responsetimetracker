@@ -1,0 +1,22 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!--<Deterministic>false</Deterministic>-->
+    <!--<OutputPath>$(MSBuildThisFileDirectory)\bin\$(Configuration)\</OutputPath>-->
+  </PropertyGroup>
+  <PropertyGroup>
+    <Product>ML.ResponseTimeTracker</Product>
+    <Company>Martin Lacina</Company>
+    <Copyright>Copyright © Martin Lacina 2025</Copyright>
+    <NeutralLanguage>en</NeutralLanguage>
+    <LangVersion>Latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Nerdbank.GitVersioning">
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>
