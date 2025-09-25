@@ -1,0 +1,477 @@
+@page
+@model ML.ResponseTimeTracker.Web.Pages.IndexModel
+@{
+    ViewData["Title"] = "Home";
+}
+
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h2 id="titleTrackedIps">Tracked IPs</h2>
+    <div>
+        <label for="pageSize">Page size:</label>
+        <select id="pageSize" class="form-select d-inline-block w-auto">
+            <option value="50">50</option>
+            <option value="100" selected>100</option>
+            <option value="500">500</option>
+        </select>
+    </div>
+</div>
+
+<table class="table table-striped" id="ipsTable">
+    <thead>
+        <tr>
+            <th>IP</th>
+            <th>Last (ms)</th>
+            <th>Avg (ms)</th>
+            <th>Availability (%)</th>
+            <th class="chart-header">Chart</th>
+        </tr>
+    </thead>
+    <tbody></tbody>
+</table>
+
+<nav>
+    <ul class="pagination" id="pagination"></ul>
+</nav>
+
+<!-- Force fixed column width for chart column and consistent canvas sizing -->
+<style>
+    /* Ensure the chart column is fixed width */
+    #ipsTable td.chart-cell, #ipsTable th.chart-header { width: 860px; }
+    /* Force canvas display size and prevent Chart.js from stretching it via CSS */
+    #ipsTable td.chart-cell canvas.chart-canvas {
+        width: 860px !important;
+        height: 80px !important;
+        max-width: none;
+        display: block;
+    }
+</style>
+
+<script>
+    const apiUrl = '/api/trackers';
+    let currentPage = 0;
+    const charts = new Map(); // canvasId -> Chart instance
+    const snapshots = new Map(); // address -> snapshot object
+    const queuedUpdates = new Map(); // address -> [{ item, retries }]
+    const retryTimers = new Map(); // address -> timeout id
+    const MAX_RETRIES = 6;
+    const RETRY_DELAY_MS = 300;
+    let uiOptions = { RefreshInterval: 1000, LogDebugInfo: false };
+    // connection and state variables
+    let connection = null;
+    let paused = false;
+
+    // ui logging helpers (only log when UiOptions.LogDebugInfo is true)
+    function shouldLog() {
+        return uiOptions && uiOptions.LogDebugInfo;
+    }
+
+    function dbg(...args) { if (shouldLog()) console.debug(...args); }
+    function info(...args) { if (shouldLog()) console.info(...args); }
+
+    // Helper to create a safe DOM id from an IP address
+    function getSafeId(address) {
+        return address.replace(/[^a-zA-Z0-9_-]/g, '_');
+    }
+
+    async function fetchInitialPage(page, pageSize) {
+        const res = await fetch(`${apiUrl}?page=${page}&pageSize=${pageSize}`);
+        return res.json();
+    }
+
+    function enqueueUpdate(item) {
+        const addr = item.ip.address;
+        const q = queuedUpdates.get(addr) || [];
+        q.push({ item, retries: 0 });
+        queuedUpdates.set(addr, q);
+        scheduleRetry(addr);
+    }
+
+    function scheduleRetry(addr) {
+        if (retryTimers.has(addr)) return;
+        const t = setTimeout(() => {
+            retryTimers.delete(addr);
+            processQueuedForAddress(addr);
+        }, RETRY_DELAY_MS);
+        retryTimers.set(addr, t);
+    }
+
+    function processQueuedForAddress(addr) {
+        const q = queuedUpdates.get(addr);
+        if (!q || q.length === 0) return;
+        const remaining = [];
+        for (const entry of q) {
+            try {
+                const item = entry.item;
+                const safeId = getSafeId(item.ip.address);
+                const row = document.getElementById(`row-${safeId}`);
+                const canvas = row ? row.querySelector('canvas') : null;
+                if (row && canvas) {
+                    updateRow(row, item);
+                    console.debug('Applied queued update for', addr);
+                } else {
+                    entry.retries++;
+                    if (entry.retries < MAX_RETRIES) {
+                        remaining.push(entry);
+                    } else {
+                        if (shouldLog()) console.warn('Dropping queued update for', addr);
+                    }
+                }
+            } catch (err) {
+                console.error('Error applying queued entry for', addr, err);
+            }
+        }
+        if (remaining.length > 0) {
+            queuedUpdates.set(addr, remaining);
+            scheduleRetry(addr);
+        } else {
+            queuedUpdates.delete(addr);
+        }
+    }
+
+    function processQueuedForVisible(visibleSet) {
+        for (const addr of visibleSet) {
+            processQueuedForAddress(addr);
+        }
+    }
+
+    function ensureRowFor(item) {
+        const safeId = getSafeId(item.ip.address);
+        const rowId = `row-${safeId}`;
+        let tr = document.getElementById(rowId);
+        if (!tr) {
+            tr = document.createElement('tr');
+            tr.id = rowId;
+            tr.dataset.ip = item.ip.address;
+            tr.innerHTML = `
+                <td class="ip-cell">
+                    <div class="fw-bold">${item.ip.displayName}</div>
+                    <div class="text-muted small">${item.ip.address}</div>
+                </td>
+                <td class="last-cell">${item.lastResponseTimeMs}</td>
+                <td class="avg-cell">${item.avgResponseTimeMs.toFixed(1)}</td>
+                <td class="avail-cell">${(item.availability * 100).toFixed(1)}</td>
+                <td class="chart-cell"><canvas id="chart-${safeId}" class="chart-canvas" width="860" height="80"></canvas></td>
+            `;
+            document.querySelector('#ipsTable tbody').appendChild(tr);
+        }
+
+        // ensure chart instance exists (create if missing)
+        const canvasId = `chart-${safeId}`;
+        if (!charts.has(canvasId)) {
+            const canvas = document.getElementById(canvasId);
+            if (canvas) {
+                const chart = createChart(canvas);
+                charts.set(canvasId, chart);
+                dbg('Created chart', canvasId);
+
+                // after creating the chart, try to apply any queued updates for this address
+                try {
+                    processQueuedForAddress(item.ip.address);
+                } catch (e) {
+                    /* ignore */
+                }
+            }
+        }
+        return tr;
+    }
+
+    // Helper to create a Chart.js instance for a canvas (centralized to avoid duplicate code)
+    function createChart(canvas) {
+        const ctx = canvas.getContext('2d');
+        const chart = new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels: [],
+                datasets: [{
+                    label: 'Response time (ms)',
+                    data: [],
+                    borderWidth: 2,
+                    tension: 0.2,
+                    backgroundColor: 'rgba(0,0,0,0)',
+                    // per-segment color based on configurable thresholds
+                    segment: {
+                        borderColor: ctx => {
+                            const v = ctx.p1 && ctx.p1.parsed ? ctx.p1.parsed.y : (ctx.p1 && ctx.p1.raw ? ctx.p1.raw : null);
+                            if (v == null) return 'rgba(0,0,0,0)';
+                            const g = (uiOptions && uiOptions.ThresholdGreenMs) || 50;
+                            const b = (uiOptions && uiOptions.ThresholdBlueMs) || 100;
+                            const o = (uiOptions && uiOptions.ThresholdOrangeMs) || 500;
+                            if (v < g) return '#28a745'; // green
+                            if (v < b) return '#0d6efd'; // blue
+                            if (v < o) return '#fd7e14'; // orange
+                            return '#6f42c1'; // violet
+                        }
+                    },
+                    pointRadius: 2,
+                    pointBackgroundColor: ctx => {
+                        const v = ctx.raw;
+                        if (v == null) return 'rgba(0,0,0,0)';
+                        const g = (uiOptions && uiOptions.ThresholdGreenMs) || 50;
+                        const b = (uiOptions && uiOptions.ThresholdBlueMs) || 100;
+                        const o = (uiOptions && uiOptions.ThresholdOrangeMs) || 500;
+                        if (v < g) return '#28a745';
+                        if (v < b) return '#0d6efd';
+                        if (v < o) return '#fd7e14';
+                        return '#6f42c1';
+                    }
+                }, {
+                    label: 'Unreachable',
+                    data: [],
+                    borderColor: '#dc3545',
+                    backgroundColor: 'rgba(220,53,69,0.15)',
+                    showLine: false,
+                    pointRadius: 3
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                plugins: {
+                    legend: { display: false }
+                },
+                devicePixelRatio: window.devicePixelRatio || 1,
+                elements: { point: { radius: 0 } },
+                spanGaps: true,
+                scales: { x: { display: false } }
+            }
+        });
+        return chart;
+    }
+
+    function updateRow(tr, item) {
+        const safeId = getSafeId(item.ip.address);
+        const canvasId = `chart-${safeId}`;
+
+        tr.querySelector('.last-cell').textContent = item.lastResponseTimeMs;
+        tr.querySelector('.avg-cell').textContent = item.avgResponseTimeMs.toFixed(1);
+        tr.querySelector('.avail-cell').textContent = (item.availability * 100).toFixed(1);
+
+        // update ip cell display name/address in case display name changed
+        const ipCell = tr.querySelector('.ip-cell');
+        if (ipCell) {
+            ipCell.querySelector('.fw-bold').textContent = item.ip.displayName;
+            ipCell.querySelector('.text-muted').textContent = item.ip.address;
+        }
+
+        let chart = charts.get(canvasId);
+        if (!chart) {
+            // create chart on demand if it wasn't created earlier
+            const canvas = document.getElementById(canvasId);
+            if (canvas) {
+                chart = createChart(canvas);
+                charts.set(canvasId, chart);
+                dbg('Created chart on-demand', canvasId);
+            }
+        }
+
+        if (chart) {
+            const labels = item.samples.map(s => new Date(s.timestamp).toLocaleTimeString());
+            const dataReachable = item.samples.map(s => s.isReachable ? s.responseTimeMs : null);
+            const dataUnreachable = item.samples.map(s => s.isReachable ? null : 0);
+            chart.data.labels = labels;
+            chart.data.datasets[0].data = dataReachable;
+            chart.data.datasets[1].data = dataUnreachable;
+            chart.update('none'); // fast update without animation
+            dbg('Updated chart', canvasId, 'points', labels.length);
+        }
+    }
+
+    function removeChartsNotInSet(keepAddresses) {
+        const tbody = document.querySelector('#ipsTable tbody');
+        const rows = Array.from(tbody.children);
+        for (const row of rows) {
+            const addr = row.dataset.ip;
+            if (!keepAddresses.has(addr)) {
+                // destroy chart instance if present
+                const canvas = row.querySelector('canvas');
+                if (canvas) {
+                    const chart = charts.get(canvas.id);
+                    if (chart) {
+                        chart.destroy();
+                        charts.delete(canvas.id);
+                    }
+                }
+                row.remove();
+            }
+        }
+    }
+
+    function renderPageFromSnapshots(page, pageSize) {
+        const all = Array.from(snapshots.values());
+        // sort by display name for deterministic paging
+        all.sort((a, b) => a.ip.displayName.localeCompare(b.ip.displayName));
+        const total = all.length;
+        const start = page * pageSize;
+        const pageItems = all.slice(start, start + pageSize);
+
+        const keep = new Set(pageItems.map(i => i.ip.address));
+        removeChartsNotInSet(keep);
+
+        pageItems.forEach(item => {
+            const tr = ensureRowFor(item);
+            updateRow(tr, item);
+        });
+
+        // attempt to process any queued updates for visible items
+        processQueuedForVisible(keep);
+
+        renderPagination(page, pageSize, total);
+    }
+
+    function renderPagination(page, pageSize, total) {
+        currentPage = page;
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        const ul = document.getElementById('pagination');
+        ul.innerHTML = '';
+        for (let p = 0; p < totalPages; p++) {
+            const li = document.createElement('li');
+            li.className = 'page-item' + (p === page ? ' active' : '');
+            li.innerHTML = `<a class="page-link" href="#">${p + 1}</a>`;
+            li.addEventListener('click', (e) => { e.preventDefault(); changePage(p); });
+            ul.appendChild(li);
+        }
+    }
+
+    function changePage(newPage) {
+        // pause applying hub updates while we're changing page
+        paused = true;
+        currentPage = newPage;
+        const pageSize = Number(document.getElementById('pageSize').value);
+        renderPageFromSnapshots(currentPage, pageSize);
+        // resume immediately after render (renderPageFromSnapshots is synchronous)
+        paused = false;
+    }
+
+    async function initialize() {
+        const pageSize = Number(document.getElementById('pageSize').value);
+        // fetch initial page to seed snapshots map (also ensures server-side paging info)
+        const initial = await fetchInitialPage(0, pageSize);
+        initial.items.forEach(i => snapshots.set(i.ip.address, i));
+
+        renderPageFromSnapshots(0, pageSize);
+
+        // start SignalR connection after initial page is rendered
+        connection = new signalR.HubConnectionBuilder()
+            .withUrl('/hubs/trackers')
+            .withAutomaticReconnect()
+            .build();
+
+        connection.on('TrackersUpdated', (data) => {
+            // always update snapshots map
+            dbg('TrackersUpdated received', data && data.length);
+            data.forEach(item => snapshots.set(item.ip.address, item));
+            // if paused (page change / initial render) do not re-render
+            if (paused) return;
+            try {
+                renderPageFromSnapshots(currentPage, Number(document.getElementById('pageSize').value));
+            } catch (e) {
+                console.error('Render failed after hub update', e);
+            }
+        });
+
+        // Handle per-item updates sent by the server (TrackerUpdated)
+        connection.on('TrackerUpdated', (item) => {
+            try {
+                dbg('TrackerUpdated received', item && item.ip && item.ip.address);
+                if (!item || !item.ip) return;
+
+                // update snapshots map
+                snapshots.set(item.ip.address, item);
+
+                if (paused) {
+                    // when paused, just cache into snapshots; also enqueue if row missing so it can be applied later
+                    enqueueUpdate(item);
+                    return;
+                }
+
+                const pageSize = Number(document.getElementById('pageSize').value);
+
+                // determine if the updated item is visible on the current page
+                const all = Array.from(snapshots.values());
+                all.sort((a, b) => a.ip.displayName.localeCompare(b.ip.displayName));
+                const start = currentPage * pageSize;
+                const visible = all.slice(start, start + pageSize).map(i => i.ip.address);
+
+                if (!visible.includes(item.ip.address)) {
+                    // not visible on current page — keep in snapshots and enqueue so it can be applied when page changes
+                    enqueueUpdate(item);
+                    return;
+                }
+
+                // update only the affected row if it exists; otherwise enqueue for retry
+                const safeId = getSafeId(item.ip.address);
+                const row = document.getElementById(`row-${safeId}`);
+                if (row) {
+                    const canvas = row.querySelector('canvas');
+                    if (canvas) {
+                        updateRow(row, item);
+                    } else {
+                        // canvas not created yet — queue for retry
+                        enqueueUpdate(item);
+                    }
+                } else {
+                    // row not present yet (race) — queue for retry and also re-render current page for safety
+                    enqueueUpdate(item);
+                    try { renderPageFromSnapshots(currentPage, pageSize); } catch(e){ /* ignore */ }
+                }
+            } catch (err) {
+                console.error('Error applying TrackerUpdated', err);
+                // fall back to full render to be safe
+                try { renderPageFromSnapshots(currentPage, Number(document.getElementById('pageSize').value)); } catch(e){ /* ignore */ }
+            }
+        });
+
+        try {
+            await connection.start();
+            info('SignalR connection started');
+        } catch (err) {
+            console.error('Failed to start SignalR connection', err);
+        }
+    }
+
+    document.getElementById('pageSize').addEventListener('change', () => {
+        // pause while page size change re-renders
+        paused = true;
+        changePage(0);
+        paused = false;
+    });
+
+    // fetch Ui options from server to configure client behavior
+    async function loadUiOptions() {
+        try {
+            const res = await fetch('/ui/options');
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data) {
+                uiOptions = {
+                    RefreshInterval: (data.refreshInterval && data.refreshInterval.totalMilliseconds) || 1000,
+                    LogDebugInfo: !!data.logDebugInfo
+                };
+                // expose human-readable time window (from TrackerOptions) to update the UI title
+                uiOptions.timeWindowHuman = data.timeWindow && data.timeWindow.human ? data.timeWindow.human : null;
+                try {
+                    const titleEl = document.getElementById('titleTrackedIps');
+                    if (titleEl) {
+                        if (uiOptions.timeWindowHuman) titleEl.textContent = `Tracked IPs for ${uiOptions.timeWindowHuman}`;
+                        else titleEl.textContent = 'Tracked IPs';
+                    }
+                } catch (e) { /* ignore DOM update failures */ }
+            }
+        } catch (e) {
+            /* ignore */
+        }
+    }
+
+    // Defer initialization until DOMContentLoaded so Chart.js and SignalR scripts (loaded in the layout)
+    // have been executed and `Chart` / `signalR` globals are available.
+    document.addEventListener('DOMContentLoaded', async () => {
+        try {
+            await loadUiOptions();
+        } catch (e) { /* ignore */ }
+        try {
+            await initialize();
+        } catch (err) {
+            console.error(err);
+        }
+    });
+</script>

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>@ViewData["Title"] - ML.ResponseTimeTracker</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.1/dist/css/bootstrap.min.css" />
+    <!-- Favicons -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="shortcut icon" href="/favicon.svg" />
+    <style>
+        /* small styling for the app icon shown before the title */
+        .app-icon {
+            vertical-align: middle;
+            width: 28px;
+            height: 28px;
+            display: inline-block;
+            margin-right: .5rem;
+        }
+    </style>
+</head>
+<body>
+    <div class="container py-4">
+        <header>
+            <h1 class="mb-4"><img src="/favicon.svg" alt="ML.ResponseTimeTracker" class="app-icon"/>ML.ResponseTimeTracker</h1>
+        </header>
+
+        <main role="main" class="pb-3">
+            @RenderBody()
+        </main>
+
+        <footer class="border-top pt-3 mt-4">
+            <small class="text-muted">&copy; @DateTime.UtcNow.Year - Martin Lacina - ML.ResponseTimeTracker</small>
+        </footer>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.1/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@@microsoft/signalr@7.0.10/dist/browser/signalr.min.js"></script>
+</body>
+</html>
